@@ -37,6 +37,8 @@ services:
       - ivrit-models:/models
     environment:
       LOG_DIR: /tmp/logs
+      # The image's home dir (/app) is not writable by the ivrit user.
+      HF_HOME: /tmp/hf
 
 networks:
   ivrit-internal:
