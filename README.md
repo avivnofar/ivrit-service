@@ -1,5 +1,26 @@
 # ivrit-service
 
+**Hebrew speech-to-text you can run yourself, on a small CPU-only server.**
+
+This project takes the open Hebrew speech models published by
+[ivrit.ai](https://ivrit.ai) and turns them into a service that other tools and
+AI agents can call. It follows the model's life cycle in three stages:
+
+1. **Import:** pull the ivrit.ai Whisper model from Hugging Face, pinned to an
+   exact revision, and run it through the official
+   [`ivrit`](https://github.com/ivrit-ai/ivrit-py) package. **Done.**
+2. **Apply:** serve it as a small HTTP API in a container, on an arm64 server
+   with no GPU, for transcription jobs from agents and scripts. **Built (v1).**
+3. **Evaluate and train:** measure accuracy on real recordings, compare it with
+   other engines, and fine-tune the model only where the measurements show a
+   gap. **Planned.**
+
+Credit: the models and the `ivrit` package come from the
+[ivrit.ai](https://github.com/ivrit-ai) project. This repo adds the service,
+the container and the operating setup around them.
+
+---
+
 A small, self-contained Hebrew speech-to-text HTTP service. It runs
 [ivrit.ai](https://ivrit.ai)'s `ivrit-ai/whisper-large-v3-turbo-ct2` model on
 CPU (int8) with faster-whisper, loaded through the official
@@ -57,9 +78,8 @@ docker compose ps        # health: starting → healthy (model load ~10 s on 1.5
 If `logs/` is not writable by uid 10001, the service still runs and logs to
 stdout only (it logs a `file_logging_disabled` warning).
 
-The image is published to GHCR from a private repo, so the package is
-private: the host needs `docker login ghcr.io` with a token that has
-`read:packages` before the first pull.
+The image is published to GHCR as a public package, so the host pulls it
+without logging in.
 
 ### 3. Call it
 
