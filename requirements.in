@@ -1,0 +1,13 @@
+# Top-level runtime dependencies. requirements.txt is generated from this:
+#   uv pip compile requirements.in --python-version 3.14 --python-platform aarch64-manylinux_2_28 --generate-hashes -o requirements.txt
+# The ivrit package has no "faster-whisper" extra (only "all", which pulls torch
+# and pyannote), so faster-whisper is pinned next to it.
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+ivrit==0.2.7
+faster-whisper==1.2.1
+huggingface-hub==2.5.0
+# faster-whisper 1.2.1 calls av.open(..., metadata_errors="ignore"); av 19.0.2
+# rejects that argument (TypeError on every transcription). 18.1.1 accepts it.
+av==18.1.1

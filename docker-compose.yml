@@ -1,0 +1,51 @@
+# ivrit-service: Hebrew speech-to-text (ivrit.ai Whisper turbo, CPU int8).
+#
+# First time only — download the pinned model into the ivrit-models volume:
+#   docker compose --profile fetch run --rm model-fetch
+# Then:
+#   IVRIT_TAG=<short-sha> docker compose up -d ivrit
+#
+# The service has no published ports and sits on an internal-only network.
+# Other containers reach it at http://ivrit:8000 by joining `ivrit-internal`.
+
+name: ivrit
+
+x-image: &image ghcr.io/avivnofar/ivrit-service:${IVRIT_TAG:-latest}
+
+services:
+  ivrit:
+    image: *image
+    restart: unless-stopped
+    networks:
+      - ivrit-internal
+    volumes:
+      - ivrit-models:/models
+      - ./logs:/logs
+    environment:
+      HF_HUB_OFFLINE: "1"
+    mem_limit: 3g
+    memswap_limit: 3g
+
+  model-fetch:
+    image: *image
+    profiles: ["fetch"]
+    restart: "no"
+    command: ["python", "-m", "app.fetch_model"]
+    networks:
+      - default
+    volumes:
+      - ivrit-models:/models
+    environment:
+      LOG_DIR: /tmp/logs
+      # The image's home dir (/app) is not writable by the ivrit user.
+      HF_HOME: /tmp/hf
+
+networks:
+  ivrit-internal:
+    name: ivrit-internal
+    internal: true
+  default: {}
+
+volumes:
+  ivrit-models:
+    name: ivrit-models
