@@ -1,0 +1,4 @@
+# Evaluation harness only. Never add these to the service's requirements.txt.
+httpx==0.29.0
+# tests
+pytest==9.2.0

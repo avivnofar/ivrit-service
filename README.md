@@ -244,6 +244,75 @@ Environment variables (all optional):
 | `QUEUE_MAX` | `8` | waiting requests beyond the one in progress |
 | `LOG_DIR` | `/logs` | |
 
+## Evaluation (WER / CER)
+
+`eval/run_eval.py` sends recordings with known transcripts to the running
+service and scores what comes back. It is a separate tool: its dependencies are
+in `eval/requirements.txt` and never go into the service image.
+
+**Audio stays outside this repo.** No recordings, no manifests that point at
+private recordings, no transcripts of real people. Keep them on the VM (or
+wherever you run the tool) and pass the path.
+
+Manifest: a UTF-8 CSV with a header row and two columns. Relative paths are
+resolved against the manifest's own directory. A BOM (as spreadsheets write it)
+is fine; quote any text that contains a comma.
+
+```csv
+audio_path,reference_text
+clips/001.ogg,"שלום, זו הקלטה ראשונה"
+/data/eval/002.wav,ההקלטה השנייה
+```
+
+Run it from any container on `ivrit-internal` (the service publishes no
+ports):
+
+```sh
+uv venv -p 3.11 && uv pip install -r eval/requirements.txt
+python eval/run_eval.py /data/eval/manifest.csv --url http://ivrit:8000 --out /data/eval/results.csv
+```
+
+It sends one file at a time with `language=he` (`--language` to change),
+waits up to 4 hours per file (`--timeout`), and retries a file up to 3 times
+when the service answers 503 `model_loading` or `queue_full`, waiting for
+`Retry-After`. It ignores `HTTP(S)_PROXY` unless you pass `--use-env-proxy`,
+because a proxy outside the Docker network cannot reach `ivrit`.
+
+Output: one line per file while it runs, then the totals, and a results CSV
+with per-file WER, CER, error counts, `audio_s`, `processing_s`, the
+normalized reference and hypothesis, and the raw hypothesis. Exit code is 1 if
+any file failed. Example of the totals:
+
+```text
+files: 40  ok: 39  failed: 1
+WER: 12.34%  (321 errors / 2601 reference words)
+CER: 4.56%  (612 errors / 13420 reference chars)
+audio: 2410.5 s  processing: 4380.2 s
+processing / audio: 1.82x
+```
+
+(The numbers above show the format only; nothing has been measured with this
+tool yet.)
+
+How it scores:
+
+- Both texts go through `eval/normalize.py` first: niqqud and cantillation
+  removed, geresh/gershayim/quotes deleted inside the word (`צה"ל` → `צהל`),
+  every other punctuation mark (including maqaf and `-`) becomes a space, bidi
+  marks removed, Latin lowercased, whitespace collapsed. Digits and number
+  words are not unified (`3` ≠ `שלוש`).
+- WER is word-level Levenshtein distance over reference words; CER is the same
+  over characters, spaces included.
+- The totals are corpus-level (all errors / all reference words), so a long
+  file counts more than a short one. Failed files are listed and left out.
+- `audio_s` is the `duration_s` the service returns.
+
+Tests use text fixtures and a mocked HTTP endpoint only:
+
+```sh
+pytest eval/tests
+```
+
 ## Development
 
 Python 3.14 (the newest release with aarch64 wheels for every dependency; see
