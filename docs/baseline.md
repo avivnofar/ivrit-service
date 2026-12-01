@@ -192,6 +192,82 @@ What the rows show:
   `model.transcribe(audio, language="he")` with faster-whisper's defaults
   (beam 5, **no VAD**) and the default compute type (presumably float16 on
   GPU), while this service runs **int8 on CPU with VAD on**.
+  [Where the 0.6 points go](#where-the-06-points-go) separates them.
+
+## Where the 0.6 points go
+
+Two variants, run 2026-12-01 on the same 167 files with the same
+service, model, hardware and scoring as the baseline. Each changes one
+thing:
+
+- **a. VAD off:** `int8`, requests sent with `vad_filter=false`
+  (`run_eval.py --vad-filter false`). Everything else is the default.
+- **b. float32:** service started with `COMPUTE_TYPE=float32`, VAD on
+  (default). **Stopped at 126 of 167 files.** By then variant a had
+  answered the question, and b could not be deployed anyway (see below).
+
+```text
+all 167 files                     WER     CER     processing/audio
+baseline (int8, VAD on)           21.29%  11.57%  3.02x
+a. int8, VAD off                  20.72%  11.30%  3.06x
+ivrit.ai predictions, our scoring 20.7%   11.3%   -
+```
+
+b only covers 126 files, so all four are compared on those same 126
+(1174 s of audio):
+
+```text
+126 files done by b               WER     CER     processing/audio  median per file
+baseline (int8, VAD on)           20.79%  11.54%  2.90x             26.8 s
+a. int8, VAD off                  20.65%  11.60%  2.96x             27.3 s
+b. float32, VAD on                21.30%  11.71%  6.02x             56.1 s
+ivrit.ai predictions, our scoring 20.74%  11.51%  -                 -
+```
+
+**VAD closes the gap; float32 does not.**
+
+- Turning VAD off brings WER from 21.29% to 20.72%, the same as ivrit.ai's
+  own predictions scored our way (20.7%), and CER to 11.30% (theirs 11.3%).
+- The transcripts themselves move towards ivrit.ai's. After normalization,
+  134 of 167 transcripts are word-for-word identical to the leaderboard's
+  with VAD off, against 101 with VAD on. This is the stronger evidence: the
+  WER change alone is 16 word errors out of 2823, spread over many files (25
+  better, 17 worse), too few to separate from noise by itself.
+- float32 makes no difference to accuracy on the 126 files it finished
+  (21.30% vs 20.79% for the baseline, 11 more word errors). It agrees with
+  the leaderboard on 83 of 126 transcripts, against 79 for the baseline and
+  103 for VAD off. The remaining differences from the leaderboard (33 files
+  with VAD off) are probably int8/CPU against ivrit.ai's GPU setup. I did not
+  test that.
+- Most of the 0.6 points come from the 41 files that b did not reach. On the
+  126 files the four rows sit within 0.7 points of each other. This
+  measurement is no finer than about half a point.
+
+**Speed cost.**
+
+- **VAD off:** +1.2% in total processing on these clips (4563.8 s →
+  4616.9 s), median per file 26.8 s → 27.3 s. That is the expected cost on
+  short, fully spoken clips. VAD only saves time where there is silence to
+  skip. The one near-silent file here (0.84 s, `5056734897370955044`) went
+  from 0.05 s with VAD to 22.4 s without it, and the transcript is empty
+  either way.
+- **float32:** about 2.1 times slower than int8 (6.02x against 2.90x on the
+  same 126 files). The service also holds about 3.6 GiB resident (VmHWM 3.64
+  GiB) against about 1.5 GiB for int8, which is over the 3 GB cap planned for
+  the server container. It cannot be deployed as configured.
+
+**Recommendation (not applied in this PR):** make `vad_filter=false` the
+default. First, test it on real long recordings (the podcast audio in T5).
+VAD is there to skip long silences and non-speech in long recordings. That
+saves processing time, and it can stop Whisper from inventing text over
+silence. FLEURS clips are short and fully spoken, so this test cannot show
+either effect. If VAD helps on long recordings, an alternative is to keep it
+on and tune its parameters (`min_silence_duration_ms`, `speech_pad_ms`). Its
+cost on FLEURS is probably speech cut at segment edges, though I did not check
+that file by file. Keep `COMPUTE_TYPE=int8`.
+
+Per-file results for both variants, and the paired comparison, stay outside
+the repo, like the baseline's.
 
 ## Reproduce
 
@@ -199,6 +275,9 @@ What the rows show:
 MODELS_DIR=/path/to/models LOG_DIR=/tmp/logs \
   uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --workers 1
 python -u eval/run_eval.py manifest.csv --url http://127.0.0.1:8000 --out results.csv --resume
+# variant a: same service, VAD off per request
+python -u eval/run_eval.py manifest.csv --url http://127.0.0.1:8000 --out results-vadoff.csv --resume --vad-filter false
+# variant b: restart the service with COMPUTE_TYPE=float32, then run with --out results-fp32.csv
 ```
 
 If the run dies, run the same command again: `--resume` picks up where it

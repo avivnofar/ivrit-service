@@ -289,6 +289,11 @@ a long manifest can be worked through in chunks:
 python eval/run_eval.py manifest.csv --url http://ivrit:8000 --out results.csv --resume --max-files 40
 ```
 
+To compare decoding settings, `--vad-filter true|false` and `--beam-size N`
+are sent as the service's form fields of the same name. Without them nothing
+is sent and the service's defaults apply. The setting is not stored in the
+CSV, so give each setting its own `--out`.
+
 Output: one line per file while it runs, then the totals, and a results CSV
 with per-file WER, CER, error counts, `audio_s`, `processing_s`, the
 normalized reference and hypothesis, and the raw hypothesis. Exit code is 1 if
