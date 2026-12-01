@@ -1,0 +1,225 @@
+"""Score ivrit-service against a manifest of recordings with known transcripts.
+
+    python eval/run_eval.py manifest.csv --url http://ivrit:8000 --out results.csv
+
+The manifest is a UTF-8 CSV with a header row and two columns, ``audio_path``
+and ``reference_text``. Relative audio paths are resolved against the
+manifest's own directory. Every file is sent to ``POST {url}/transcribe`` one
+at a time (the service has a single worker, so parallel requests only queue).
+
+Scores use :func:`normalize.normalize_hebrew` on both sides. Overall WER/CER
+are corpus-level: total edits divided by total reference words/characters,
+not the mean of per-file rates, so long files weigh more than short ones.
+Files that fail (HTTP error, timeout, missing file) are listed and left out of
+the overall scores.
+
+Audio never belongs in this repo; keep the manifest and recordings outside it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+import time
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import httpx
+
+from normalize import normalize_hebrew
+
+RETRYABLE = {"model_loading", "queue_full"}
+
+
+@dataclass
+class Row:
+    audio_path: str
+    status: str = "ok"            # ok | error
+    error: str = ""
+    http_status: int | None = None
+    audio_s: float | None = None  # duration_s from the service, if it returned one
+    processing_s: float | None = None
+    ref_words: int = 0
+    word_errors: int = 0
+    wer: float | None = None
+    ref_chars: int = 0
+    char_errors: int = 0
+    cer: float | None = None
+    reference_norm: str = ""
+    hypothesis_norm: str = ""
+    hypothesis: str = ""
+
+
+def edit_distance(ref: list, hyp: list) -> int:
+    """Levenshtein distance (substitutions + deletions + insertions)."""
+    prev = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        cur = [i]
+        for j, h in enumerate(hyp, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (r != h)))
+        prev = cur
+    return prev[-1]
+
+
+def _rate(errors: int, total: int) -> float | None:
+    if total:
+        return errors / total
+    return 0.0 if errors == 0 else None  # empty reference: undefined unless hypothesis is empty too
+
+
+def score(reference: str, hypothesis: str, row: Row) -> Row:
+    ref, hyp = normalize_hebrew(reference), normalize_hebrew(hypothesis)
+    row.reference_norm, row.hypothesis_norm = ref, hyp
+    ref_w, hyp_w = ref.split(), hyp.split()
+    row.ref_words, row.word_errors = len(ref_w), edit_distance(ref_w, hyp_w)
+    row.ref_chars, row.char_errors = len(ref), edit_distance(list(ref), list(hyp))
+    row.wer, row.cer = _rate(row.word_errors, row.ref_words), _rate(row.char_errors, row.ref_chars)
+    return row
+
+
+def read_manifest(path: Path) -> list[tuple[Path, str]]:
+    # utf-8-sig: spreadsheet apps prepend a BOM when saving Hebrew CSV
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        missing = {"audio_path", "reference_text"} - set(reader.fieldnames or [])
+        if missing:
+            raise SystemExit(f"{path}: missing column(s): {', '.join(sorted(missing))}")
+        entries = []
+        for n, rec in enumerate(reader, start=2):
+            audio = (rec["audio_path"] or "").strip()
+            if not audio:
+                raise SystemExit(f"{path}:{n}: empty audio_path")
+            p = Path(audio)
+            entries.append((p if p.is_absolute() else path.parent / p, rec["reference_text"] or ""))
+    if not entries:
+        raise SystemExit(f"{path}: no rows")
+    return entries
+
+
+def transcribe(client: httpx.Client, url: str, audio: Path, language: str,
+               retries: int, sleep=time.sleep) -> dict:
+    """POST one file. Retries only on 503 model_loading / queue_full, honouring Retry-After."""
+    for attempt in range(retries + 1):
+        with audio.open("rb") as f:
+            resp = client.post(f"{url}/transcribe", files={"file": (audio.name, f)},
+                               data={"language": language})
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            code = resp.json().get("error", "")
+        except ValueError:
+            code = ""
+        if resp.status_code == 503 and code in RETRYABLE and attempt < retries:
+            sleep(float(resp.headers.get("Retry-After", "30")))
+            continue
+        raise HttpFailure(resp.status_code, code or resp.text[:200])
+    raise AssertionError("unreachable")
+
+
+class HttpFailure(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+
+
+def evaluate(entries, client: httpx.Client, url: str, language: str, retries: int = 3,
+             sleep=time.sleep, log=print) -> list[Row]:
+    rows = []
+    for i, (audio, reference) in enumerate(entries, 1):
+        row = Row(audio_path=str(audio))
+        try:
+            if not audio.is_file():
+                raise FileNotFoundError(f"not found: {audio}")
+            data = transcribe(client, url, audio, language, retries, sleep)
+            row.http_status = 200
+            row.hypothesis = data.get("text", "")
+            row.processing_s = data.get("processing_s")
+            row.audio_s = data.get("duration_s")
+            score(reference, row.hypothesis, row)
+        except HttpFailure as exc:
+            row.status, row.error, row.http_status = "error", str(exc), exc.status
+        except (OSError, httpx.HTTPError, ValueError) as exc:
+            row.status, row.error = "error", f"{type(exc).__name__}: {exc}"
+        rows.append(row)
+        log(f"[{i}/{len(entries)}] {_line(row)}")
+    return rows
+
+
+def _pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{x * 100:.2f}%"
+
+
+def _line(row: Row) -> str:
+    if row.status != "ok":
+        return f"{row.audio_path}  ERROR {row.error}"
+    return (f"{row.audio_path}  WER {_pct(row.wer)}  CER {_pct(row.cer)}  "
+            f"audio {row.audio_s if row.audio_s is not None else 'n/a'} s  "
+            f"processing {row.processing_s} s")
+
+
+def summarize(rows: list[Row]) -> dict:
+    ok = [r for r in rows if r.status == "ok"]
+    words, w_err = sum(r.ref_words for r in ok), sum(r.word_errors for r in ok)
+    chars, c_err = sum(r.ref_chars for r in ok), sum(r.char_errors for r in ok)
+    audio = [r.audio_s for r in ok if r.audio_s is not None]
+    return {
+        "files": len(rows), "ok": len(ok), "failed": len(rows) - len(ok),
+        # nothing scored -> n/a, not 0%
+        "wer": _rate(w_err, words) if ok else None, "cer": _rate(c_err, chars) if ok else None,
+        "ref_words": words, "word_errors": w_err, "ref_chars": chars, "char_errors": c_err,
+        "audio_s": round(sum(audio), 3), "audio_s_missing": len(ok) - len(audio),
+        "processing_s": round(sum(r.processing_s or 0 for r in ok), 3),
+    }
+
+
+def write_results(rows: list[Row], path: Path) -> None:
+    names = [f.name for f in fields(Row)]
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=names)
+        w.writeheader()
+        for r in rows:
+            w.writerow({n: ("" if getattr(r, n) is None else getattr(r, n)) for n in names})
+
+
+def format_summary(s: dict) -> str:
+    lines = [
+        f"files: {s['files']}  ok: {s['ok']}  failed: {s['failed']}",
+        f"WER: {_pct(s['wer'])}  ({s['word_errors']} errors / {s['ref_words']} reference words)",
+        f"CER: {_pct(s['cer'])}  ({s['char_errors']} errors / {s['ref_chars']} reference chars)",
+        f"audio: {s['audio_s']} s  processing: {s['processing_s']} s",
+    ]
+    if s["audio_s"] and s["processing_s"]:
+        lines.append(f"processing / audio: {s['processing_s'] / s['audio_s']:.2f}x")
+    if s["audio_s_missing"]:
+        lines.append(f"note: {s['audio_s_missing']} file(s) had no duration_s in the response")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("manifest", type=Path)
+    ap.add_argument("--url", default="http://ivrit:8000", help="service base URL (default: %(default)s)")
+    ap.add_argument("--out", type=Path, default=Path("eval-results.csv"), help="results CSV (default: %(default)s)")
+    ap.add_argument("--language", default="he")
+    ap.add_argument("--timeout", type=float, default=4 * 3600,
+                    help="seconds per request; the service is slower than real time (default: %(default)s)")
+    ap.add_argument("--retries", type=int, default=3, help="retries on 503 model_loading/queue_full")
+    ap.add_argument("--use-env-proxy", action="store_true",
+                    help="honour HTTP(S)_PROXY. Off by default: the service sits on an internal "
+                         "Docker network that an outside proxy cannot reach")
+    args = ap.parse_args(argv)
+
+    entries = read_manifest(args.manifest)
+    with httpx.Client(timeout=httpx.Timeout(args.timeout, connect=10), transport=transport,
+                      trust_env=args.use_env_proxy) as client:
+        rows = evaluate(entries, client, args.url.rstrip("/"), args.language, args.retries)
+    write_results(rows, args.out)
+    summary = summarize(rows)
+    print(format_summary(summary))
+    print(f"results: {args.out}")
+    return 0 if summary["failed"] == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
