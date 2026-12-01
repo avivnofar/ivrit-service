@@ -298,9 +298,11 @@ How it scores:
 
 - Both texts go through `eval/normalize.py` first: niqqud and cantillation
   removed, geresh/gershayim/quotes deleted inside the word (`צה"ל` → `צהל`),
-  every other punctuation mark (including maqaf and `-`) becomes a space, bidi
-  marks removed, Latin lowercased, whitespace collapsed. Digits and number
-  words are not unified (`3` ≠ `שלוש`).
+  every other punctuation mark or symbol (including maqaf, `-`, `%`, `₪`)
+  becomes a space, bidi marks removed, Latin lowercased, whitespace collapsed.
+  Digits and number words are not unified (`3` ≠ `שלוש`). This follows
+  ivrit-ai's own `evaluate_model.py`, except that words inside `(...)` and
+  `[...]` are kept rather than dropped.
 - WER is word-level Levenshtein distance over reference words; CER is the same
   over characters, spaces included.
 - The totals are corpus-level (all errors / all reference words), so a long

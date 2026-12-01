@@ -19,7 +19,6 @@ from normalize import normalize_hebrew
     ("עורב – מתוך ויקיפדיה", "עורב מתוך ויקיפדיה"),
     ("בית־ספר", "בית ספר"),     # maqaf
     ("בית-ספר", "בית ספר"),
-    ("(הערה) [סוגריים]", "הערה סוגריים"),
     # geresh, gershayim and quotes stay inside the word
     ('צה"ל', "צהל"),
     ("צה״ל", "צהל"),
@@ -31,9 +30,12 @@ from normalize import normalize_hebrew
     ("‫שלום‬ עולם", "שלום עולם"),
     # whitespace
     ("  שלום \t\n עולם  ", "שלום עולם"),
-    # Latin lowercased, digits and currency kept
+    # Latin lowercased, digits kept, symbols become spaces
     ("NanoClaw ו-ivrit.ai", "nanoclaw ו ivrit ai"),
-    ("50 ₪", "50 ₪"),
+    ("50₪ ו-20%", "50 ו 20"),
+    ("1+1=2", "1 1 2"),
+    # words inside brackets are kept (Whisper's normalizer would drop them)
+    ("(הערה) [סוגריים]", "הערה סוגריים"),
     ("", ""),
     ("?!.,", ""),
 ])
