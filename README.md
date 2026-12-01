@@ -278,6 +278,17 @@ when the service answers 503 `model_loading` or `queue_full`, waiting for
 `Retry-After`. It ignores `HTTP(S)_PROXY` unless you pass `--use-env-proxy`,
 because a proxy outside the Docker network cannot reach `ivrit`.
 
+Each file's row is written to the results CSV and flushed as soon as it is
+scored, so a run that is killed part-way keeps what it finished. It refuses to
+overwrite an existing results file; continue it with `--resume`, which skips
+files that already have an `ok` row, retries the ones that failed, and prints
+totals over every row in the file. `--max-files N` stops after N new files, so
+a long manifest can be worked through in chunks:
+
+```sh
+python eval/run_eval.py manifest.csv --url http://ivrit:8000 --out results.csv --resume --max-files 40
+```
+
 Output: one line per file while it runs, then the totals, and a results CSV
 with per-file WER, CER, error counts, `audio_s`, `processing_s`, the
 normalized reference and hypothesis, and the raw hypothesis. Exit code is 1 if
