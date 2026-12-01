@@ -125,3 +125,89 @@ def test_real_http_round_trip(tmp_path):
     assert path == "/transcribe" and ctype.startswith("multipart/form-data")
     assert b'name="file"; filename="clip.ogg"' in body and b"placeholder" in body
     assert b'name="language"\r\n\r\nhe\r\n' in body
+
+
+def _names_sent(log):
+    def handler(request):
+        body = request.read().decode("utf-8", "replace")
+        log.append(body.split('filename="', 1)[1].split('"', 1)[0])
+        return fake_service(request)
+    return handler
+
+
+def test_each_row_is_on_disk_before_the_next_request(manifest, tmp_path):
+    out = tmp_path / "results.csv"
+    seen = []
+
+    def handler(request):
+        # By the time file N+1 is sent, the CSV must already hold rows 1..N.
+        seen.append([r["audio_path"].rsplit("/", 1)[-1] for r in csv.DictReader(out.open(encoding="utf-8"))])
+        return fake_service(request)
+
+    run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out)],
+                  transport=httpx.MockTransport(handler))
+    assert seen == [[], ["a.ogg"], ["a.ogg", "b.ogg"]]
+
+
+def test_crash_mid_run_keeps_finished_rows(manifest, tmp_path):
+    out = tmp_path / "results.csv"
+
+    def handler(request):
+        if b'filename="b.ogg"' in request.read():
+            raise KeyboardInterrupt  # stands in for the process being killed
+        return fake_service(request)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out)],
+                      transport=httpx.MockTransport(handler))
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert [(r["audio_path"].rsplit("/", 1)[-1], r["status"]) for r in rows] == [("a.ogg", "ok")]
+
+
+def test_resume_skips_scored_files_retries_failed_and_summarizes_all(manifest, tmp_path, capsys):
+    out = tmp_path / "results.csv"
+    first = []
+    run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out), "--max-files", "2"],
+                  transport=httpx.MockTransport(_names_sent(first)))
+    assert first == ["a.ogg", "b.ogg"]
+    # Make b.ogg look like it failed last time; it must be sent again.
+    rows = run_eval.read_results(out)
+    rows[1].status, rows[1].error = "error", "ConnectError: refused"
+    run_eval.write_results(rows, out)
+    capsys.readouterr()
+
+    second = []
+    code = run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out), "--resume"],
+                         transport=httpx.MockTransport(_names_sent(second)))
+    printed = capsys.readouterr().out
+    assert second == ["b.ogg", "broken.ogg"]  # a.ogg skipped; missing.ogg fails before any request
+    assert code == 1
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    names = [r["audio_path"].rsplit("/", 1)[-1] for r in rows]
+    assert names == ["a.ogg", "b.ogg", "broken.ogg", "missing.ogg"]  # old error row replaced, no duplicates
+    assert "resume: 1 file(s) already scored, 3 to go" in printed
+    # Same summary as one uninterrupted run over the whole manifest.
+    assert "files: 4  ok: 2  failed: 2" in printed
+    assert "WER: 16.67%" in printed
+
+
+def test_resume_when_everything_is_done_sends_nothing(manifest, tmp_path, capsys):
+    out = tmp_path / "results.csv"
+    run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out), "--max-files", "2"],
+                  transport=httpx.MockTransport(fake_service))
+    m2 = tmp_path / "two.csv"
+    m2.write_text("\n".join(manifest.read_text(encoding="utf-8-sig").splitlines()[:3]) + "\n", encoding="utf-8")
+    sent = []
+    code = run_eval.main([str(m2), "--url", "http://svc:8000", "--out", str(out), "--resume"],
+                         transport=httpx.MockTransport(_names_sent(sent)))
+    assert sent == [] and code == 0
+    assert "files: 2  ok: 2  failed: 0" in capsys.readouterr().out
+
+
+def test_existing_results_need_resume(manifest, tmp_path):
+    out = tmp_path / "results.csv"
+    out.write_text("keep me\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="--resume"):
+        run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out)],
+                      transport=httpx.MockTransport(fake_service))
+    assert out.read_text(encoding="utf-8") == "keep me\n"

@@ -13,6 +13,12 @@ not the mean of per-file rates, so long files weigh more than short ones.
 Files that fail (HTTP error, timeout, missing file) are listed and left out of
 the overall scores.
 
+Each row is written to the results CSV (and flushed) as soon as it is scored,
+so a run that dies part-way keeps everything done so far. ``--resume`` skips
+audio files that already have an ``ok`` row in that CSV, retries the ones that
+failed, and reports the summary over every row in the file. ``--max-files N``
+stops after N new files, to cut a long run into chunks.
+
 Audio never belongs in this repo; keep the manifest and recordings outside it.
 """
 
@@ -20,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import sys
 import time
 from dataclasses import dataclass, fields
@@ -157,7 +164,7 @@ class HttpFailure(Exception):
 
 
 def evaluate(entries, client: httpx.Client, url: str, language: str, retries: int = 3,
-             sleep=time.sleep, log=print) -> list[Row]:
+             sleep=time.sleep, log=print, on_row=None) -> list[Row]:
     rows = []
     for i, (audio, reference) in enumerate(entries, 1):
         row = Row(audio_path=str(audio))
@@ -175,6 +182,8 @@ def evaluate(entries, client: httpx.Client, url: str, language: str, retries: in
         except (OSError, httpx.HTTPError, ValueError) as exc:
             row.status, row.error = "error", f"{type(exc).__name__}: {exc}"
         rows.append(row)
+        if on_row is not None:
+            on_row(row)
         log(f"[{i}/{len(entries)}] {_line(row)}")
     return rows
 
@@ -206,13 +215,59 @@ def summarize(rows: list[Row]) -> dict:
     }
 
 
+FIELDS = [f.name for f in fields(Row)]
+_INT = {"http_status", "ref_words", "word_errors", "ref_chars", "char_errors"}
+_FLOAT = {"audio_s", "processing_s", "wer", "cer"}
+
+
+def _csv_dict(r: Row) -> dict:
+    return {n: ("" if getattr(r, n) is None else getattr(r, n)) for n in FIELDS}
+
+
 def write_results(rows: list[Row], path: Path) -> None:
-    names = [f.name for f in fields(Row)]
-    with path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=names)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
         for r in rows:
-            w.writerow({n: ("" if getattr(r, n) is None else getattr(r, n)) for n in names})
+            w.writerow(_csv_dict(r))
+    os.replace(tmp, path)
+
+
+def read_results(path: Path) -> list[Row]:
+    with path.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != FIELDS:
+            raise SystemExit(f"{path}: not a results file from this script (columns differ)")
+        rows = []
+        for rec in reader:
+            row = Row(audio_path=rec["audio_path"])
+            for n in FIELDS[1:]:
+                v = rec[n]
+                if n in _INT:
+                    v = int(v) if v != "" else (None if n == "http_status" else 0)
+                elif n in _FLOAT:
+                    v = float(v) if v != "" else None
+                setattr(row, n, v)
+            rows.append(row)
+        return rows
+
+
+class ResultsWriter:
+    """Appends one row at a time and flushes it to disk before the next file."""
+
+    def __init__(self, path: Path, keep: list[Row]):
+        write_results(keep, path)  # header plus rows carried over from a previous run
+        self._f = path.open("a", newline="", encoding="utf-8")
+        self._w = csv.DictWriter(self._f, fieldnames=FIELDS)
+
+    def __call__(self, row: Row) -> None:
+        self._w.writerow(_csv_dict(row))
+        self._f.flush()
+        os.fsync(self._f.fileno())
+
+    def close(self) -> None:
+        self._f.close()
 
 
 def format_summary(s: dict) -> str:
@@ -238,16 +293,36 @@ def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = 
     ap.add_argument("--timeout", type=float, default=4 * 3600,
                     help="seconds per request; the service is slower than real time (default: %(default)s)")
     ap.add_argument("--retries", type=int, default=3, help="retries on 503 model_loading/queue_full")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep the ok rows already in --out, skip those files, retry the failed ones")
+    ap.add_argument("--max-files", type=int, default=None,
+                    help="send at most N files in this run (use with --resume to work in chunks)")
     ap.add_argument("--use-env-proxy", action="store_true",
                     help="honour HTTP(S)_PROXY. Off by default: the service sits on an internal "
                          "Docker network that an outside proxy cannot reach")
     args = ap.parse_args(argv)
 
     entries = read_manifest(args.manifest)
-    with httpx.Client(timeout=httpx.Timeout(args.timeout, connect=10), transport=transport,
-                      trust_env=args.use_env_proxy) as client:
-        rows = evaluate(entries, client, args.url.rstrip("/"), args.language, args.retries)
-    write_results(rows, args.out)
+    keep: list[Row] = []
+    if args.resume and args.out.exists():
+        keep = [r for r in read_results(args.out) if r.status == "ok"]
+        done = {r.audio_path for r in keep}
+        entries = [(a, t) for a, t in entries if str(a) not in done]
+        print(f"resume: {len(done)} file(s) already scored, {len(entries)} to go", flush=True)
+    elif args.out.exists():
+        raise SystemExit(f"{args.out} exists; pass --resume to continue it, or choose another --out")
+    if args.max_files is not None:
+        entries = entries[:args.max_files]
+
+    writer = ResultsWriter(args.out, keep)
+    try:
+        with httpx.Client(timeout=httpx.Timeout(args.timeout, connect=10), transport=transport,
+                          trust_env=args.use_env_proxy) as client:
+            evaluate(entries, client, args.url.rstrip("/"), args.language, args.retries,
+                     log=lambda m: print(m, flush=True), on_row=writer)
+    finally:
+        writer.close()
+    rows = read_results(args.out)  # everything in the file, this run and earlier ones
     summary = summarize(rows)
     print(format_summary(summary))
     print(f"results: {args.out}")
