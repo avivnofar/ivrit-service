@@ -19,6 +19,11 @@ audio files that already have an ``ok`` row in that CSV, retries the ones that
 failed, and reports the summary over every row in the file. ``--max-files N``
 stops after N new files, to cut a long run into chunks.
 
+``--vad-filter true|false`` and ``--beam-size N`` are sent as the service's
+form fields of the same name; left out, they are not sent and the service's
+defaults apply. They are not recorded in the results CSV, so use a separate
+``--out`` per setting.
+
 Audio never belongs in this repo; keep the manifest and recordings outside it.
 """
 
@@ -138,12 +143,16 @@ def read_manifest(path: Path) -> list[tuple[Path, str]]:
 
 
 def transcribe(client: httpx.Client, url: str, audio: Path, language: str,
-               retries: int, sleep=time.sleep) -> dict:
-    """POST one file. Retries only on 503 model_loading / queue_full, honouring Retry-After."""
+               retries: int, sleep=time.sleep, options: dict | None = None) -> dict:
+    """POST one file. Retries only on 503 model_loading / queue_full, honouring Retry-After.
+
+    ``options`` holds extra form fields (``vad_filter``, ``beam_size``); a field
+    that is not given is not sent, so the service's own default applies.
+    """
+    data = {"language": language, **(options or {})}
     for attempt in range(retries + 1):
         with audio.open("rb") as f:
-            resp = client.post(f"{url}/transcribe", files={"file": (audio.name, f)},
-                               data={"language": language})
+            resp = client.post(f"{url}/transcribe", files={"file": (audio.name, f)}, data=data)
         if resp.status_code == 200:
             return resp.json()
         try:
@@ -164,14 +173,14 @@ class HttpFailure(Exception):
 
 
 def evaluate(entries, client: httpx.Client, url: str, language: str, retries: int = 3,
-             sleep=time.sleep, log=print, on_row=None) -> list[Row]:
+             sleep=time.sleep, log=print, on_row=None, options: dict | None = None) -> list[Row]:
     rows = []
     for i, (audio, reference) in enumerate(entries, 1):
         row = Row(audio_path=str(audio))
         try:
             if not audio.is_file():
                 raise FileNotFoundError(f"not found: {audio}")
-            data = transcribe(client, url, audio, language, retries, sleep)
+            data = transcribe(client, url, audio, language, retries, sleep, options)
             row.http_status = 200
             row.hypothesis = data.get("text", "")
             row.processing_s = data.get("processing_s")
@@ -284,12 +293,23 @@ def format_summary(s: dict) -> str:
     return "\n".join(lines)
 
 
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
+
+
 def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("manifest", type=Path)
     ap.add_argument("--url", default="http://ivrit:8000", help="service base URL (default: %(default)s)")
     ap.add_argument("--out", type=Path, default=Path("eval-results.csv"), help="results CSV (default: %(default)s)")
     ap.add_argument("--language", default="he")
+    ap.add_argument("--vad-filter", choices=["true", "false"], default=None,
+                    help="send the service's vad_filter form field (default: not sent, service default)")
+    ap.add_argument("--beam-size", type=_positive_int, default=None,
+                    help="send the service's beam_size form field (default: not sent, service default)")
     ap.add_argument("--timeout", type=float, default=4 * 3600,
                     help="seconds per request; the service is slower than real time (default: %(default)s)")
     ap.add_argument("--retries", type=int, default=3, help="retries on 503 model_loading/queue_full")
@@ -301,6 +321,13 @@ def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = 
                     help="honour HTTP(S)_PROXY. Off by default: the service sits on an internal "
                          "Docker network that an outside proxy cannot reach")
     args = ap.parse_args(argv)
+    options = {}
+    if args.vad_filter is not None:
+        options["vad_filter"] = args.vad_filter
+    if args.beam_size is not None:
+        options["beam_size"] = str(args.beam_size)
+    if options:
+        print("form fields: " + ", ".join(f"{k}={v}" for k, v in options.items()), flush=True)
 
     entries = read_manifest(args.manifest)
     keep: list[Row] = []
@@ -319,7 +346,7 @@ def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = 
         with httpx.Client(timeout=httpx.Timeout(args.timeout, connect=10), transport=transport,
                           trust_env=args.use_env_proxy) as client:
             evaluate(entries, client, args.url.rstrip("/"), args.language, args.retries,
-                     log=lambda m: print(m, flush=True), on_row=writer)
+                     log=lambda m: print(m, flush=True), on_row=writer, options=options)
     finally:
         writer.close()
     rows = read_results(args.out)  # everything in the file, this run and earlier ones

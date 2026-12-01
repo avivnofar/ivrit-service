@@ -211,3 +211,89 @@ def test_existing_results_need_resume(manifest, tmp_path):
         run_eval.main([str(manifest), "--url", "http://svc:8000", "--out", str(out)],
                       transport=httpx.MockTransport(fake_service))
     assert out.read_text(encoding="utf-8") == "keep me\n"
+
+
+def _form_fields(body: str) -> dict:
+    """Plain (non-file) multipart fields of a request body, as {name: value}."""
+    fields = {}
+    for part in body.split("Content-Disposition: form-data; ")[1:]:
+        head, _, rest = part.partition("\r\n\r\n")
+        if "filename=" in head:
+            continue
+        fields[head.split('name="', 1)[1].split('"', 1)[0]] = rest.split("\r\n", 1)[0]
+    return fields
+
+
+def _fields_sent(log):
+    def handler(request):
+        body = request.read().decode("utf-8", "replace")
+        log.append(_form_fields(body))
+        return fake_service(request)
+    return handler
+
+
+def test_decode_options_not_sent_by_default(manifest, tmp_path):
+    sent = []
+    run_eval.main([str(manifest), "--url", "http://svc", "--out", str(tmp_path / "r.csv")],
+                  transport=httpx.MockTransport(_fields_sent(sent)))
+    assert sent and all(f == {"language": "he"} for f in sent)
+
+
+@pytest.mark.parametrize("args, expected", [
+    (["--vad-filter", "false"], {"language": "he", "vad_filter": "false"}),
+    (["--vad-filter", "true", "--beam-size", "1"],
+     {"language": "he", "vad_filter": "true", "beam_size": "1"}),
+    (["--beam-size", "8"], {"language": "he", "beam_size": "8"}),
+])
+def test_decode_options_sent_as_form_fields(manifest, tmp_path, capsys, args, expected):
+    sent = []
+    run_eval.main([str(manifest), "--url", "http://svc", "--out", str(tmp_path / "r.csv"), *args],
+                  transport=httpx.MockTransport(_fields_sent(sent)))
+    assert len(sent) == 3  # a, b, broken (missing.ogg never sent)
+    assert all(f == expected for f in sent)
+    assert "form fields: " in capsys.readouterr().out
+
+
+def test_decode_options_kept_on_resume_and_retry(manifest, tmp_path):
+    out = tmp_path / "r.csv"
+    run_eval.main([str(manifest), "--url", "http://svc", "--out", str(out), "--max-files", "1",
+                   "--vad-filter", "false"], transport=httpx.MockTransport(fake_service))
+    sent, calls = [], {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:  # first try of the resumed run: model still loading
+            request.read()
+            return httpx.Response(503, json={"error": "model_loading"}, headers={"Retry-After": "0"})
+        return _fields_sent(sent)(request)
+
+    run_eval.main([str(manifest), "--url", "http://svc", "--out", str(out), "--resume",
+                   "--vad-filter", "false", "--beam-size", "2"], transport=httpx.MockTransport(handler))
+    assert sent and all(f == {"language": "he", "vad_filter": "false", "beam_size": "2"} for f in sent)
+
+
+@pytest.mark.parametrize("bad", [["--vad-filter", "no"], ["--beam-size", "0"], ["--beam-size", "x"]])
+def test_decode_options_rejected(manifest, tmp_path, bad):
+    with pytest.raises(SystemExit) as exc:
+        run_eval.main([str(manifest), "--out", str(tmp_path / "r.csv"), *bad])
+    assert exc.value.code == 2
+    assert not (tmp_path / "r.csv").exists()
+
+
+def test_real_http_round_trip_sends_decode_options(tmp_path):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    _Handler.seen.clear()
+    try:
+        (tmp_path / "clip.ogg").write_bytes(b"placeholder")
+        m = tmp_path / "m.csv"
+        m.write_text("audio_path,reference_text\nclip.ogg,שלום עולם\n", encoding="utf-8")
+        code = run_eval.main([str(m), "--url", f"http://127.0.0.1:{srv.server_port}",
+                              "--out", str(tmp_path / "r.csv"), "--vad-filter", "false",
+                              "--beam-size", "5"])
+    finally:
+        srv.shutdown()
+    assert code == 0
+    body = _Handler.seen[0][2]
+    assert b'name="vad_filter"\r\n\r\nfalse\r\n' in body
+    assert b'name="beam_size"\r\n\r\n5\r\n' in body
