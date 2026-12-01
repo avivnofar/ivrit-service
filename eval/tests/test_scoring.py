@@ -1,5 +1,8 @@
 """Text fixtures only."""
 
+import random
+import time
+
 import pytest
 
 from run_eval import Row, edit_distance, score, summarize
@@ -17,6 +20,48 @@ from run_eval import Row, edit_distance, score, summarize
 ])
 def test_edit_distance(ref, hyp, d):
     assert edit_distance(ref, hyp) == d
+
+
+def _dp_distance(ref, hyp):
+    """Plain O(n*m) table, kept here as the oracle for the fast version."""
+    prev = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        cur = [i]
+        for j, h in enumerate(hyp, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (r != h)))
+        prev = cur
+    return prev[-1]
+
+
+def test_edit_distance_matches_dp_table():
+    rng = random.Random(1234)
+    for _ in range(500):
+        alphabet = "אבגד הו"[: rng.randint(1, 7)]
+        ref = [rng.choice(alphabet) for _ in range(rng.randint(0, 90))]
+        hyp = [rng.choice(alphabet) for _ in range(rng.randint(0, 90))]
+        assert edit_distance(ref, hyp) == _dp_distance(ref, hyp), (ref, hyp)
+
+
+def test_edit_distance_hour_long_transcript_is_fast():
+    # ~40k characters is roughly one hour of transcribed Hebrew speech.
+    rng = random.Random(42)
+    letters = "אבגדהוזחטיכלמנסעפצקרשת "
+    ref = [rng.choice(letters) for _ in range(40_000)]
+    hyp = list(ref)
+    for _ in range(4_000):  # ~10% character noise
+        i = rng.randrange(len(hyp))
+        op = rng.randrange(3)
+        if op == 0:
+            hyp[i] = rng.choice(letters)
+        elif op == 1:
+            del hyp[i]
+        else:
+            hyp.insert(i, rng.choice(letters))
+    start = time.perf_counter()
+    d = edit_distance(ref, hyp)
+    elapsed = time.perf_counter() - start
+    assert 0 < d <= 4_000
+    assert elapsed < 5.0, f"took {elapsed:.2f} s"
 
 
 def test_score_perfect_after_normalization():

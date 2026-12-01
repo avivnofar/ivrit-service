@@ -52,14 +52,47 @@ class Row:
 
 
 def edit_distance(ref: list, hyp: list) -> int:
-    """Levenshtein distance (substitutions + deletions + insertions)."""
-    prev = list(range(len(hyp) + 1))
-    for i, r in enumerate(ref, 1):
-        cur = [i]
-        for j, h in enumerate(hyp, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (r != h)))
-        prev = cur
-    return prev[-1]
+    """Levenshtein distance (substitutions + deletions + insertions).
+
+    Bit-parallel (Myers 1999, in Hyyrö's form for global distance): one column
+    of the DP table is held as bits of a Python int, so the loop runs once per
+    token of the longer sequence. A ~40k-character transcript takes well under
+    a second instead of hours with the O(n*m) cell-by-cell table.
+    """
+    # Common prefix/suffix never costs anything; drop it.
+    lo = 0
+    while lo < len(ref) and lo < len(hyp) and ref[lo] == hyp[lo]:
+        lo += 1
+    hi_r, hi_h = len(ref), len(hyp)
+    while hi_r > lo and hi_h > lo and ref[hi_r - 1] == hyp[hi_h - 1]:
+        hi_r, hi_h = hi_r - 1, hi_h - 1
+    a, b = ref[lo:hi_r], hyp[lo:hi_h]
+    if len(a) > len(b):
+        a, b = b, a  # bits for the shorter one, iterate over the longer one
+    m = len(a)
+    if m == 0:
+        return len(b)
+
+    peq: dict = {}
+    for i, tok in enumerate(a):
+        peq[tok] = peq.get(tok, 0) | (1 << i)
+    mask, top = (1 << m) - 1, 1 << (m - 1)
+    pv, mv, dist = mask, 0, m
+    for tok in b:
+        eq = peq.get(tok, 0)
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = mv | ~(xh | pv)
+        mh = pv & xh
+        if ph & top:
+            dist += 1
+        elif mh & top:
+            dist -= 1
+        ph = (ph << 1) | 1
+        mh <<= 1
+        pv = (mh | ~(xv | ph)) & mask
+        mv = ph & xv
+    return dist
 
 
 def _rate(errors: int, total: int) -> float | None:
