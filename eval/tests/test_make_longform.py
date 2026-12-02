@@ -155,3 +155,34 @@ def test_build_is_deterministic(tmp_path):
         assert (a / name).read_bytes() == (b / name).read_bytes(), name
     c, _ = _build(tmp_path, seed=8)
     assert (a / "gaps.csv").read_bytes() != (c / "gaps.csv").read_bytes()
+
+
+def test_level_hits_target_rms():
+    x = (0.001 * np.sin(2 * np.pi * 300 * np.arange(ml.SR) / ml.SR)).astype(np.float32)  # about -63 dBFS
+    y, gain = ml.level(x, -20.0)
+    assert ml.rms_dbfs(y) == pytest.approx(-20.0, abs=0.01)
+    assert gain == pytest.approx(-20.0 - ml.rms_dbfs(x), abs=0.01)
+
+
+def test_level_is_peak_limited():
+    x = np.zeros(ml.SR, np.float32)
+    x[100] = 0.01  # one click: reaching -20 dBFS RMS would need a peak far above full scale
+    y, gain = ml.level(x, -20.0)
+    assert 20 * np.log10(np.abs(y).max()) == pytest.approx(ml.PEAK_CEILING_DBFS, abs=0.01)
+    assert ml.rms_dbfs(y) < -20.0
+    assert ml.level(np.zeros(10, np.float32), -20.0)[1] == 0.0
+
+
+def test_build_with_clip_dbfs(tmp_path):
+    def quiet_or_loud(path):
+        amp = 0.001 if path.name.startswith(("1", "3", "5")) else 0.3
+        return (amp * np.sin(2 * np.pi * 220 * np.arange(8 * ml.SR) / ml.SR)).astype(np.float32)
+
+    out = tmp_path / "lvl"
+    meta = ml.build(_rows(200), tmp_path, out, 7, speech_min=10, exclude_min=5, clip_dbfs=-20.0, load=quiet_or_loud)
+    audio = ml.decode(out / "longform.flac")
+    for s in csv.DictReader(open(out / "sentences.csv", encoding="utf-8")):
+        seg = audio[round(float(s["start_s"]) * ml.SR):round(float(s["end_s"]) * ml.SR)]
+        assert ml.rms_dbfs(seg) == pytest.approx(-20.0, abs=0.1)
+    assert meta["clip_dbfs"] == -20.0
+    assert meta["clip_gain_db"]["max"] > 40 > meta["clip_gain_db"]["min"]

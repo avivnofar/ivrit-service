@@ -17,6 +17,10 @@ Outputs in --out-dir (all outside the repo):
                       block_silence | noise)
     meta.json         seed, counts, durations
 
+FLEURS levels vary widely (about a third of the he_il test recordings are
+below -45 dBFS RMS). --clip-dbfs brings every clip to one RMS level, with the
+gain capped so that no peak goes above -1 dBFS.
+
 Deterministic: the same inputs and --seed give byte-identical outputs.
 """
 from __future__ import annotations
@@ -50,6 +54,7 @@ NOISE_DBFS = -40.0
 # ~12-16 chars/s.
 MAX_CHARS_PER_S = 25.0
 MIN_CLIP_S = 1.0
+PEAK_CEILING_DBFS = -1.0
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,15 @@ def rms_dbfs(x: np.ndarray) -> float:
     return float(20 * np.log10(np.sqrt(np.mean(np.square(x, dtype=np.float64)))))
 
 
+def level(audio: np.ndarray, target_dbfs: float) -> tuple[np.ndarray, float]:
+    """Scale `audio` to an RMS of `target_dbfs`, capped by PEAK_CEILING_DBFS. Returns (audio, gain_db)."""
+    peak = float(np.abs(audio).max()) if len(audio) else 0.0
+    if peak == 0.0:
+        return audio, 0.0
+    gain_db = min(target_dbfs - rms_dbfs(audio), PEAK_CEILING_DBFS - 20 * np.log10(peak))
+    return (audio * np.float32(10 ** (gain_db / 20))).astype(np.float32), round(float(gain_db), 2)
+
+
 def decode(path: Path) -> np.ndarray:
     """Any audio file -> 16 kHz mono float32."""
     import av
@@ -189,7 +203,7 @@ def write_flac(path: Path, audio: np.ndarray) -> None:
 
 
 def build(rows: list[Row], audio_dir: Path, out_dir: Path, seed: int, speech_min: float,
-          exclude_min: float = 25.0, load=decode) -> dict:
+          exclude_min: float = 25.0, clip_dbfs: float | None = None, load=decode) -> dict:
     rng = random.Random(seed)
     clips = select_clips(rows, baseline_subset_ids(rows, exclude_min), speech_min * 60, rng)
     gaps = plan_gaps(len(clips) - 1, rng)
@@ -198,8 +212,12 @@ def build(rows: list[Row], audio_dir: Path, out_dir: Path, seed: int, speech_min
     parts, sentences, gap_rows = [], [], []
     pos = 0
     clipped = 0
+    gains = []
     for i, clip in enumerate(clips):
         audio = load(audio_dir / clip.file)
+        if clip_dbfs is not None:
+            audio, gain_db = level(audio, clip_dbfs)
+            gains.append(gain_db)
         clipped += int(np.count_nonzero(np.abs(audio) > 1.0))
         sentences.append((i, clip.sentence_id, clip.file, pos / SR, (pos + len(audio)) / SR, clip.text))
         parts.append(audio)
@@ -237,6 +255,8 @@ def build(rows: list[Row], audio_dir: Path, out_dir: Path, seed: int, speech_min
         "total_s": round(len(audio) / SR, 3),
         "gaps": by_type,
         "noise_dbfs": NOISE_DBFS,
+        "clip_dbfs": clip_dbfs,
+        "clip_gain_db": {"min": min(gains), "max": max(gains)} if gains else None,
         "samples_clipped": clipped,
         "excluded_baseline_sentences": len(baseline_subset_ids(rows, exclude_min)),
     }
@@ -253,8 +273,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--speech-min", type=float, default=20.0, help="minutes of speech (default 20)")
     ap.add_argument("--exclude-min", type=float, default=25.0,
                     help="size of the baseline subset whose sentences are left out (default 25)")
+    ap.add_argument("--clip-dbfs", type=float, default=None,
+                    help="bring every clip to this RMS level (e.g. -20); default: keep FLEURS levels")
     args = ap.parse_args(argv)
-    meta = build(read_tsv(args.tsv), args.audio_dir, args.out_dir, args.seed, args.speech_min, args.exclude_min)
+    meta = build(read_tsv(args.tsv), args.audio_dir, args.out_dir, args.seed, args.speech_min, args.exclude_min,
+                 args.clip_dbfs)
     json.dump(meta, sys.stdout, indent=2)
     print()
     return 0
