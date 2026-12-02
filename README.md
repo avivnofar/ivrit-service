@@ -266,7 +266,9 @@ services:
 Then `docker compose up -d ivrit` and check `/health` shows
 `"vad_filter_default": false`. Callers that send `vad_filter` keep getting what
 they ask for. Quote the value: a typo such as `"no"` makes the service exit at
-startup instead of silently using a default.
+startup instead of silently using a default. With `restart: unless-stopped`
+it then restarts in a loop and `/health` never answers; the reason is in
+`docker compose logs ivrit`.
 
 ## Evaluation (WER / CER)
 
