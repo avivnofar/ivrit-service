@@ -117,6 +117,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
             "model": settings.model_id,
             "model_revision": settings.model_revision,
             "compute_type": settings.compute_type,
+            "vad_filter_default": settings.vad_filter_default,
             "uptime_s": round(time.monotonic() - started, 1),
             "queue_depth": pending,
         }
@@ -129,12 +130,14 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         file: UploadFile = File(...),
         language: str = Form("he"),
         beam_size: int = Form(5),
-        vad_filter: bool = Form(True),
+        vad_filter: bool | None = Form(None),
         hotwords: str | None = Form(None),
     ):
         nonlocal pending
         request_id = uuid.uuid4().hex
         t0 = time.monotonic()
+        if vad_filter is None:
+            vad_filter = settings.vad_filter_default
         fields: dict = {"request_id": request_id, "language": language, "beam_size": beam_size,
                         "vad_filter": vad_filter, "hotwords_chars": len(hotwords or "")}
         tmp_path: Path | None = None

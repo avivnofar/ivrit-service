@@ -102,7 +102,9 @@ curl -s http://ivrit:8000/transcribe \
 ```
 
 Only `file` is required. Defaults: `language=he`, `beam_size=5`
-(allowed 1–10), `vad_filter=true`, no `hotwords` (max 1000 chars).
+(allowed 1–10), `vad_filter` from `VAD_FILTER_DEFAULT` (`true` unless set,
+see [Turning VAD off by default](#turning-vad-off-by-default)), no `hotwords`
+(max 1000 chars). A `vad_filter` sent with the request always wins.
 
 Response (200):
 
@@ -143,7 +145,7 @@ client timeouts.
 ```json
 {"status": "ready", "model_loaded": true, "model": "ivrit-ai/whisper-large-v3-turbo-ct2",
  "model_revision": "72ad623a37947395efcc3933132353790e5a12f5", "compute_type": "int8",
- "uptime_s": 195.6, "queue_depth": 0}
+ "vad_filter_default": true, "uptime_s": 195.6, "queue_depth": 0}
 ```
 
 ### 4. Read the logs
@@ -163,6 +165,9 @@ One `request` line per transcription request:
  "queue_wait_s": 0.0, "processing_s": 188.152, "segments": 41,
  "status": 200, "result": "ok", "total_s": 188.4}
 ```
+
+`vad_filter` is the value actually used: the request's own, or
+`VAD_FILTER_DEFAULT` when the request did not send one.
 
 Failed requests have `status`, `result` (the error code) and `error` (a short
 reason). Hotwords are logged as a length only.
@@ -242,7 +247,28 @@ Environment variables (all optional):
 | `MAX_UPLOAD_BYTES` | `104857600` | 100 MB |
 | `MAX_DURATION_S` | `7200` | 2 h |
 | `QUEUE_MAX` | `8` | waiting requests beyond the one in progress |
+| `VAD_FILTER_DEFAULT` | `true` | `vad_filter` for requests that don't send one; `true` or `false` (any case), anything else stops startup |
 | `LOG_DIR` | `/logs` | |
+
+### Turning VAD off by default
+
+Leave `docker-compose.yml` as it is. Next to it, create
+`docker-compose.override.yml` (Compose merges it automatically) — the one line
+that matters is `VAD_FILTER_DEFAULT`:
+
+```yaml
+services:
+  ivrit:
+    environment:
+      VAD_FILTER_DEFAULT: "false"
+```
+
+Then `docker compose up -d ivrit` and check `/health` shows
+`"vad_filter_default": false`. Callers that send `vad_filter` keep getting what
+they ask for. Quote the value: a typo such as `"no"` makes the service exit at
+startup instead of silently using a default. With `restart: unless-stopped`
+it then restarts in a loop and `/health` never answers; the reason is in
+`docker compose logs ivrit`.
 
 ## Evaluation (WER / CER)
 
