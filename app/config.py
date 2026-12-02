@@ -15,6 +15,17 @@ def _int(name: str, default: int) -> int:
     return int(os.environ.get(name, default))
 
 
+def _bool(name: str, default: bool) -> bool:
+    """Strict true/false (any case). Anything else, including empty, fails startup."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value not in ("true", "false"):
+        raise ValueError(f"{name} must be true or false, got {raw!r}")
+    return value == "true"
+
+
 @dataclass(frozen=True)
 class Settings:
     model_id: str = field(default_factory=lambda: os.environ.get("MODEL_ID", DEFAULT_MODEL_ID))
@@ -29,6 +40,8 @@ class Settings:
     max_duration_s: int = field(default_factory=lambda: _int("MAX_DURATION_S", 2 * 60 * 60))
     # Requests allowed to wait behind the one being processed. Beyond this: 503.
     queue_max: int = field(default_factory=lambda: _int("QUEUE_MAX", 8))
+    # vad_filter for requests that do not send one. A request's own value wins.
+    vad_filter_default: bool = field(default_factory=lambda: _bool("VAD_FILTER_DEFAULT", True))
     log_dir: Path = field(default_factory=lambda: Path(os.environ.get("LOG_DIR", "/logs")))
     tmp_dir: Path | None = field(
         default_factory=lambda: Path(os.environ["UPLOAD_TMP_DIR"]) if os.environ.get("UPLOAD_TMP_DIR") else None
