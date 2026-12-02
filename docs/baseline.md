@@ -269,6 +269,129 @@ that file by file. Keep `COMPUTE_TYPE=int8`.
 Per-file results for both variants, and the paired comparison, stay outside
 the repo, like the baseline's.
 
+## Long recordings
+
+FLEURS clips are short and fully spoken, so the comparison above cannot show
+what VAD is for. This section tests it on one synthetic long recording with a
+known reference. Run 2026-12-02 on `main` @ `5ea48b2`, same service, model,
+hardware and scoring as the baseline (int8, `beam_size=5`, `language=he`). The
+whole file goes in one request, once per setting.
+
+**The recording** (`eval/make_longform.py`, seed `20261202`):
+
+- 124 FLEURS he_il test clips, one per sentence, none from the baseline's 167
+  sentences: 1200.6 s of speech.
+- 123 gaps between them, 429.8 s in all: 107 short silences (0.5–4 s), 10
+  long silences (8–15 s), one 60 s block of silence, and 5 stretches of pink
+  noise at −40 dBFS RMS (3–10 s).
+- 1630.4 s (27:10) in total, 16 kHz mono FLAC. The reference is the clips'
+  `raw_transcription`, in order.
+
+**How the output is scored:**
+
+- WER and CER over the whole file, as `run_eval.py` computes them.
+- **Dropped speech:** the reference and output words are aligned (minimum
+  edit distance). A sentence counts as dropped when under 20% of its words
+  are matched, and as partial at 20–50%.
+- **Hallucinations:** an output segment counts as "in a gap" when over half
+  its duration falls inside gaps. It is a hallucination when under half of its
+  words appear in the neighbouring reference sentences. Otherwise it is real
+  speech whose timestamps stretch into the gap ("drift").
+
+### Finding: quiet speech in a long request is dropped whole
+
+The first pair ran on the clips at their FLEURS levels. FLEURS he_il test
+recordings range from −75 to −8 dBFS RMS, and 37 of the 124 clips are below
+−45 dBFS.
+
+```text
+FLEURS levels           WER     CER     processing/audio  sentences lost
+VAD on                  40.32%  34.27%  0.78x             37 (+1 scoring artifact, #25 below)
+VAD off                 39.96%  33.14%  1.16x             36 (+1 partial)
+```
+
+- **Every lost sentence is a quiet one.** With VAD on, all 37 clips below
+  −45 dBFS were lost. With VAD off, 36 were lost and one at −51.5 dBFS came
+  through partly. No clip at −37.5 dBFS or above was lost to level. The file
+  has no clips between −45 and −37.5 dBFS, so the threshold lies somewhere in
+  that range. These measurements cannot place it more precisely.
+- **The model hears these clips on their own.** The baseline has 58 clips
+  that are this quiet, sent one per request, and they were transcribed. In
+  one long request they produce no text at all, with VAD on or off. So
+  turning VAD off does not fix it. The cause is not VAD.
+- **This is the risk for raw podcast audio.** A guest on a quiet microphone
+  after a loud host can vanish from the transcript, with no error and no
+  gap in the text to show it.
+- 30% of the full FLEURS he_il test set (238 of 792 recordings) is
+  below −45 dBFS.
+
+I could not tell whether the model ignores quiet audio as such, or carries
+context forward from the loud speech and skips what follows. Sending
+`condition_on_previous_text=false` would separate the two. The service does
+not expose that option (the request takes `language`, `beam_size`,
+`vad_filter` and `hotwords` only), so it was not tested, and the service was
+not changed for it.
+
+### Normalized: VAD on against VAD off
+
+The second pair ran on the same layout with every clip brought to −20 dBFS
+RMS (`--clip-dbfs -20`, gain −11.7 to +44.4 dB, peaks capped at −1 dBFS, no
+clipped samples). The noise gaps stay at −40 dBFS.
+
+```text
+clips at -20 dBFS       WER     CER     processing/audio  dropped  in-gap words (hallucinated)
+VAD on                  17.31%  8.20%   1.04x (1687.7 s)  0        0 (0)
+VAD off                 16.60%  7.86%   1.29x (2100.3 s)  0        77 (7)
+```
+
+- **Accuracy is about the same.** VAD off is ahead by 16 word errors out of
+  2247, the same size as on FLEURS and too few to separate from noise.
+  Neither setting drops a sentence. Sentence #25 shows as "dropped" with VAD
+  on, but the model moved the words of a party's name to after the rest of
+  the sentence, so the alignment missed it. Sentence #32 is partial (42%) with
+  VAD on.
+- **VAD on saves about 20% of the processing time** (1688 s against 2100 s).
+  Gaps are 26% of the file. VAD on was still slower than real time (1.04x) on
+  this shared machine.
+- **Hallucinations: only with VAD off, and only in the 60 s silence.** Two
+  segments, 7 words, parliamentary phrases of thanks with nothing to do with
+  the neighbouring sentences: "אדוני
+  היושב-ראש, תודה." (1385.8–1386.3 s) and "תודה רבה לכם." (1415.8–1445.7 s).
+  Nothing in the short or long silences, and nothing in the noise. On the
+  FLEURS-level file, VAD off also made one up in the same block: "אדוני
+  היושב-ראש, חבריי חברי הכנסת, אני רוצה להודות את זה." (1424.0–1449.5 s, 11
+  words).
+- **Timestamps drift into gaps only with VAD off.** Five segments of real
+  speech (70 words) end well into the following long silence or noise, with
+  over half their duration in the gap, for example "אירופה היא יבשת קטנה
+  יחסית אך עם מדינות עצמאיות רבות." (604.6–618.2 s, 68% in noise). The text is
+  correct. Only the time range is wrong, which matters for subtitles or
+  jumping to a quote. With VAD on there are none.
+
+**Recommendation (not applied in this PR):** keep `vad_filter=true` as the
+default (`VAD_FILTER_DEFAULT`, PR #7). This replaces the recommendation above
+to turn it off. On long recordings VAD costs no measurable accuracy, saves
+about a fifth of the processing time on this file, and removes both the hallucinations over
+long silence and the timestamp drift. I tested no other VAD parameters, and
+nothing here points to a better middle ground.
+
+**More important than VAD: bring the audio to an even level before
+transcribing** (for example loudness normalization with ffmpeg `loudnorm`, or
+a per-segment gain). On this file it took WER from 40% to 17% and recovered
+all 37 lost sentences, far more than either VAD setting changes. Whether the
+service should do this itself, and whether real podcast audio has the same
+problem at the same levels, are open questions. T5's recordings are the place
+to check.
+
+Raw responses and the per-sentence analysis stay outside the repo.
+
+```sh
+python eval/make_longform.py --tsv test.tsv --audio-dir audio/test --out-dir longform            # FLEURS levels
+python eval/make_longform.py --tsv test.tsv --audio-dir audio/test --out-dir longform-lvl --clip-dbfs -20
+curl -F file=@longform-lvl/longform.flac -F vad_filter=true  http://127.0.0.1:8000/transcribe
+curl -F file=@longform-lvl/longform.flac -F vad_filter=false http://127.0.0.1:8000/transcribe
+```
+
 ## Reproduce
 
 ```sh

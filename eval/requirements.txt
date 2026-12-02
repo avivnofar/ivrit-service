@@ -1,4 +1,8 @@
 # Evaluation harness only. Never add these to the service's requirements.txt.
 httpx==0.29.0
+# make_longform.py (av pinned as in the service's requirements.txt)
+av==18.1.1
+numpy==2.5.5; python_version >= "3.12"
+numpy==2.4.6; python_version < "3.12"
 # tests
 pytest==9.2.0
