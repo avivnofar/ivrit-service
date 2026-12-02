@@ -376,8 +376,8 @@ long silence and the timestamp drift. I tested no other VAD parameters, and
 nothing here points to a better middle ground.
 
 **More important than VAD: bring the audio to an even level before
-transcribing** (for example loudness normalization with ffmpeg `loudnorm`, or
-a per-segment gain). On this file it took WER from 40% to 17% and recovered
+transcribing** (a per-segment gain such as ffmpeg `dynaudnorm`; one-pass
+`loudnorm` does not help, see the next section). On this file it took WER from 40% to 17% and recovered
 all 37 lost sentences, far more than either VAD setting changes. Whether the
 service should do this itself, and whether real podcast audio has the same
 problem at the same levels, are open questions. T5's recordings are the place
@@ -390,6 +390,106 @@ python eval/make_longform.py --tsv test.tsv --audio-dir audio/test --out-dir lon
 python eval/make_longform.py --tsv test.tsv --audio-dir audio/test --out-dir longform-lvl --clip-dbfs -20
 curl -F file=@longform-lvl/longform.flac -F vad_filter=true  http://127.0.0.1:8000/transcribe
 curl -F file=@longform-lvl/longform.flac -F vad_filter=false http://127.0.0.1:8000/transcribe
+```
+
+## Quiet speech in long recordings: fixes
+
+Four ways to recover the 37 quiet sentences lost from the FLEURS-level
+recording above. Run 2026-12-02 on `main` @ `da51258`: the same file (seed
+`20261202`, no `--clip-dbfs`), reference and scoring, turbo int8, `beam_size=5`,
+`language=he`, VAD on. One request per variant except chunking.
+
+### Why the quiet sentences vanish
+
+faster-whisper 1.2.1 computes the log-mel features over the whole request at
+once (`transcribe.py:916`, after VAD has joined the speech) and clamps every
+cell to at most 80 dB below the loudest cell in the whole request
+(`feature_extractor.py:227`, `max(log_spec, log_spec.max() - 8.0)`). A clip
+40 dB quieter than its neighbours sits almost entirely on that floor:
+
+```text
+share of a sentence's mel cells on the floor   37 quiet clips (<-45 dBFS)   87 others
+whole file, as sent                            89.6%                         27.8%
+the same sentence on its own                    2.3%                         18.1%
+```
+
+So the model gets near-constant input where the quiet speech is. That
+explains why VAD off did not help, and why the same clips transcribe fine one
+per request. The figures are medians over each group. VAD makes it worse
+on this file: it removed 12:18 of audio against 8:50 on the normalized file,
+so it also cut about 3.5 minutes of quiet speech before the model saw it.
+
+### Results
+
+```text
+variant                          WER     CER     processing/audio  quiet recovered  dropped  partial  in-gap words (halluc.)
+FLEURS levels, VAD on (T6)       40.32%  34.27%  0.78x             0/37             38       0        0 (0)
+FLEURS levels, VAD off (T6)      39.96%  33.14%  1.16x             0/37             36       1        89 (11)
+1 dynaudnorm                     17.58%   8.01%  1.10x             37/37            1        0        4 (0)
+2 loudnorm (control)             39.70%  33.57%  0.93x             1/37             36       0        8 (0)
+3 chunking, 27 requests          38.36%  31.16%  0.95x             5/37             32       2        0 (0)
+4 condition_on_previous_text=F   40.59%  34.39%  0.64x             0/37             38       1        8 (0)
+clips at -20 dBFS, VAD on (T6)   17.31%   8.20%  1.04x             all              1        1        0 (0)
+```
+
+"Quiet recovered" counts the 37 clips below −45 dBFS that are neither dropped
+(<20% of words matched) nor partial (20–50%). The one "dropped" sentence in
+the dynaudnorm and −20 dBFS rows is #25, the reordering artifact described
+above. Processing is the service's `processing_s` (for chunking, the sum over
+27 requests; wall time was 1561 s), except variant 4, which ran in-process
+without HTTP.
+
+1. **ffmpeg `dynaudnorm=f=500:g=11:p=0.95:m=100`** on the whole file, then
+   one request. Recovers all 37 sentences and lands within 0.3 WER points of
+   the per-clip normalized file, with no hallucinations. Every quiet clip
+   ends up above −45 dBFS (median −21.7). The filter takes 1.5 s on the
+   27-minute file. Transcription is 6% slower than the normalized file and
+   40% slower than the original, because there is now speech to decode where
+   there was none. The defaults are not enough: `g=31` (a 15.5 s window)
+   with `m=10` (at most +20 dB) still left 78% of the quiet clips' mel cells
+   on the floor, and `g=31:m=100` 49%. A window of 5.5 s and up to +40 dB is
+   what it takes when a quiet speaker follows a loud one. The cost: it also
+   lifts the −40 dBFS noise gaps to about −16 dBFS, as loud as speech. With
+   VAD on this produced no hallucination (one segment of real speech drifted
+   into a noise gap). VAD off on boosted noise was not tested.
+2. **ffmpeg `loudnorm=I=-24:LRA=7:TP=-2`, one pass.** No help, as expected.
+   The quiet clips stay where they were relative to the loud ones (median
+   −60.4 dBFS after, against −26.0 for the rest). It also takes 31 s,
+   because it upsamples to 192 kHz internally.
+3. **Chunking at silences.** ffmpeg `silencedetect=noise=-60dB:d=0.3` on the
+   audio itself; from each chunk start, cut in the middle of the longest
+   silence between +30 s and +90 s. 27 chunks of 30–87 s, no cut inside a
+   sentence. Recovers 5 of 37. Every chunk still holds at least one loud
+   sentence, so the floor is still set by it (median 84% of quiet cells on
+   the floor). It would only help where a quiet speaker talks alone for a
+   whole chunk. No hallucinations in gaps. It adds a splitter, 27 requests
+   and timestamp offsets.
+4. **`condition_on_previous_text=False`**, faster-whisper called directly
+   (same model directory and revision, int8, `cpu_threads=0`, VAD on). No
+   help. This answers the open question in the previous section: the model
+   is not carrying context forward from the loud speech and skipping what
+   follows. It is not seeing the quiet speech. This was 19% faster than the
+   service's VAD-on run, but that run went through HTTP and the service's
+   ivrit wrapper, so the speed is not a like-for-like comparison.
+
+**Recommendation (not applied in this PR):** run `dynaudnorm` with the
+parameters above on every upload before transcribing, as the service's
+default, and keep `vad_filter=true` (it keeps the boosted noise from turning
+into text). The cost is one ffmpeg pass (about 0.1% of the transcription
+time) and a binary in the image. On level-matched audio it should change
+little (not tested: the next check is to run it on the −20 dBFS file and
+confirm WER stays near 17.3%). Leave out loudnorm, chunking and
+`condition_on_previous_text` for this problem. Whether real podcast audio
+shows the same gap is still for T5. The earlier suggestion in this document
+to use `loudnorm` is wrong for this case.
+
+Raw responses, the analysis and the scripts that made them stay outside the
+repo.
+
+```sh
+ffmpeg -i longform.flac -af dynaudnorm=f=500:g=11:p=0.95:m=100 -ar 16000 -ac 1 dyn.flac
+ffmpeg -i longform.flac -af loudnorm=I=-24:LRA=7:TP=-2 -ar 16000 -ac 1 loud.flac
+curl -F file=@dyn.flac -F language=he http://127.0.0.1:8000/transcribe
 ```
 
 ## Reproduce
