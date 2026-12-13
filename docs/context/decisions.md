@@ -82,6 +82,55 @@ ivrit-py declares MIT in `pyproject.toml`; the repo has no LICENSE file.
   load adds to it transiently.
 - The GHCR package of a private repo is private: the VM needs `docker login ghcr.io`.
 
+## T9 — word times, speaker by channel, SRT (2026-12-13)
+
+Brief: Aviv, 2026-12-13 (T9 v2, code-only go). Branch `nano/t9-words-speakers`.
+
+- **Fields, all off by default:** `word_timestamps` (bool), `channels`
+  (comma list, 1-based, e.g. `2,3,6`), `srt` (bool). With none sent, the
+  response is byte-for-byte the shape it was before (existing test unchanged).
+- **One field drives both preprocessing and speakers.** The brief names the
+  speaker channels once; `channels` turns on the mix + dynaudnorm *and* the
+  labels. There is no way to get labels without the preprocessing, or the
+  reverse. Split them later if a use appears.
+- **Mix = plain sum** of the named channels, not an average — the same as the
+  `pan=mono|c0=c1+c2+c5` used in T5/T5v3. The sum may exceed full scale; it
+  stays float until dynaudnorm (p=0.95) brings it back under 1.0.
+- **dynaudnorm `f=500:g=11:p=0.95:m=100`** (T8's tuned values, not T5's
+  `f=150:g=15`). Applied only when `channels` is sent; plain uploads are not
+  touched.
+- **No ffmpeg CLI, no new dependency.** Decode, resample (16 kHz, planar
+  float, original layout so channel N stays channel N) and dynaudnorm all go
+  through PyAV's bundled FFmpeg (`av.filter.Graph`). numpy was already in the
+  lock (via faster-whisper). Streaming: decoded audio is mixed and pushed into
+  the filter in 10 s chunks, so only the mono result is held in memory, not the
+  raw channels.
+- **Energy for labels** is kept per 10 ms frame (mean square) per named
+  channel, from the raw channels after resampling to 16 kHz but before the mix
+  and before dynaudnorm. For a 2 h, 3-channel file that is ~2 MB.
+- **Word label:** mean energy over the frames the word covers (at least one
+  frame; times clamped to the file). Loudest channel wins; if the top two are
+  within 3 dB (strictly less than 3.0) the word is `overlap`. One named
+  channel → always that channel.
+- **Segment label:** majority of its words' labels, `overlap` counts as a
+  label; ties go to the label that appears first in the segment. A segment
+  with no words gets `speaker: null`.
+- **Word times are computed whenever `channels` is sent**, because labels are
+  per word; they are returned only if `word_timestamps=true`. Without
+  `channels`, `word_timestamps=true` adds `words` and nothing else (no
+  preprocessing, no speaker).
+- **Word shape:** `start`, `end` rounded to ms, `word` with faster-whisper's
+  leading space stripped, `probability` rounded to 3 places; plus `speaker`
+  when `channels` is sent.
+- **SRT:** returned inside the JSON as `"srt"` (not a separate endpoint or
+  content type), so one request gives both. One cue per segment; the segment's
+  speaker in brackets starts the line (`[ch3] ...`); empty segments skipped;
+  internal newlines collapsed. A segment with a speaker change inside it still
+  carries one label — cue splitting at speaker changes is a possible next step.
+- **Errors:** malformed `channels` → 422 `invalid_channels` before upload work;
+  a channel number above the file's channel count → 422 `invalid_channels`
+  from the worker, with the file's channel count in `detail`.
+
 ## Credits
 
 - ivrit-ai/runpod-serverless (MIT, © 2024 ivrit.ai) — reference only, no code

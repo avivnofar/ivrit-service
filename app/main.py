@@ -21,6 +21,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from faster_whisper.tokenizer import _LANGUAGE_CODES
 
+from .audio import InvalidChannels, parse_channels, to_srt
 from .config import Settings
 from .engine import AudioTooLong, Engine, InvalidAudio, Options, WhisperEngine, probe_duration
 from .logging_setup import setup_logging
@@ -132,6 +133,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         beam_size: int = Form(5),
         vad_filter: bool | None = Form(None),
         hotwords: str | None = Form(None),
+        word_timestamps: bool = Form(False),
+        channels: str | None = Form(None),
+        srt: bool = Form(False),
     ):
         nonlocal pending
         request_id = uuid.uuid4().hex
@@ -139,7 +143,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         if vad_filter is None:
             vad_filter = settings.vad_filter_default
         fields: dict = {"request_id": request_id, "language": language, "beam_size": beam_size,
-                        "vad_filter": vad_filter, "hotwords_chars": len(hotwords or "")}
+                        "vad_filter": vad_filter, "hotwords_chars": len(hotwords or ""),
+                        "word_timestamps": word_timestamps, "channels": channels, "srt": srt}
         tmp_path: Path | None = None
         try:
             if state.status != "ready":
@@ -153,6 +158,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 raise ApiError(422, "invalid_beam_size", f"beam_size must be 1..{BEAM_SIZE_MAX}")
             if hotwords is not None and len(hotwords) > HOTWORDS_MAX_CHARS:
                 raise ApiError(422, "invalid_hotwords", f"hotwords longer than {HOTWORDS_MAX_CHARS} characters")
+            speaker_channels = None
+            if channels is not None and channels.strip():
+                try:
+                    speaker_channels = parse_channels(channels)
+                except ValueError as exc:
+                    raise ApiError(422, "invalid_channels", str(exc))
 
             tmp_path, size = await _save_upload(file, settings)
             fields["file_bytes"] = size
@@ -167,7 +178,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                 queued_at = time.monotonic()
                 result = await loop.run_in_executor(
                     executor, _work, engine, settings, tmp_path,
-                    Options(language, beam_size, vad_filter, hotwords or None), queued_at,
+                    Options(language, beam_size, vad_filter, hotwords or None, word_timestamps, speaker_channels),
+                    queued_at,
                 )
             finally:
                 pending -= 1
@@ -176,6 +188,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
                           processing_s=result["processing_s"], segments=len(result["segments"]),
                           status=200, result="ok")
             result.update(model=settings.model_id, model_revision=settings.model_revision)
+            if srt:
+                result["srt"] = to_srt(result["segments"])
             return JSONResponse(result, headers={"X-Request-ID": request_id})
 
         except ApiError as err:
@@ -184,6 +198,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         except AudioTooLong as exc:
             fields.update(duration_s=round(exc.duration_s, 3), status=422, result="audio_too_long", error=str(exc))
             return error_response(request_id, ApiError(422, "audio_too_long", str(exc)))
+        except InvalidChannels as exc:
+            fields.update(status=422, result="invalid_channels", error=str(exc))
+            return error_response(request_id, ApiError(422, "invalid_channels", str(exc)))
         except InvalidAudio as exc:
             fields.update(status=415, result="invalid_audio", error=str(exc))
             return error_response(request_id, ApiError(415, "invalid_audio", str(exc)))
