@@ -15,6 +15,8 @@ from typing import Protocol
 
 import av
 
+from . import audio
+from .audio import InvalidChannels
 from .config import Settings
 
 log = logging.getLogger("ivrit_service.engine")
@@ -43,6 +45,10 @@ class Options:
     beam_size: int
     vad_filter: bool
     hotwords: str | None
+    word_timestamps: bool = False
+    # 1-based speaker channels. When set: mono = sum of these channels +
+    # dynaudnorm, and every word/segment gets a speaker label.
+    channels: tuple[int, ...] | None = None
 
 
 class Engine(Protocol):
@@ -111,14 +117,22 @@ class WhisperEngine:
     def transcribe(self, path: Path, options: Options) -> dict:
         if self._model is None:
             raise RuntimeError("model not loaded")
+        prepared = None
         try:
+            if options.channels:
+                prepared = audio.prepare(path, options.channels)
             segments, info = self._model.transcribe(
-                str(path),
+                prepared.audio if prepared is not None else str(path),
                 language=options.language,
                 beam_size=options.beam_size,
                 vad_filter=options.vad_filter,
                 hotwords=options.hotwords or None,
+                # Speaker labels are per word, so channels need word times
+                # even when the caller does not ask to see them.
+                word_timestamps=options.word_timestamps or prepared is not None,
             )
+        except InvalidChannels:
+            raise
         except (av.FFmpegError, OSError, ValueError, IndexError) as exc:
             raise InvalidAudio(f"audio could not be decoded: {type(exc).__name__}") from exc
 
@@ -129,10 +143,21 @@ class WhisperEngine:
         if info.duration > self.settings.max_duration_s:
             raise AudioTooLong(info.duration, self.settings.max_duration_s)
 
-        out = [
-            {"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
-            for s in segments
-        ]
+        out = []
+        for s in segments:
+            seg = {"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
+            words = [
+                {"start": round(w.start, 3), "end": round(w.end, 3), "word": w.word.strip(),
+                 "probability": round(w.probability, 3)}
+                for w in (s.words or [])
+            ]
+            if prepared is not None:
+                for w in words:
+                    w["speaker"] = audio.word_speaker(prepared, w["start"], w["end"])
+                seg["speaker"] = audio.segment_speaker([w["speaker"] for w in words])
+            if options.word_timestamps:
+                seg["words"] = words
+            out.append(seg)
         return {
             "text": " ".join(s["text"] for s in out if s["text"]),
             "segments": out,

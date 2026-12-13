@@ -119,6 +119,33 @@ Response (200):
 }
 ```
 
+#### Word times, speakers by channel, SRT
+
+Three optional fields, all off by default. With none of them sent, the
+response is exactly as above.
+
+```sh
+curl -s http://ivrit:8000/transcribe \
+  -F file=@studio-multitrack.wav \
+  -F word_timestamps=true \
+  -F channels=2,3,6 \
+  -F srt=true
+```
+
+- `word_timestamps=true` — each segment gets
+  `"words": [{"start", "end", "word", "probability"}]`.
+- `channels=2,3,6` — for a multitrack file with one microphone per speaker
+  (1-based channel numbers). The service mixes those channels to mono (plain
+  sum), runs `dynaudnorm=f=500:g=11:p=0.95:m=100` on the mix (the quiet-speech
+  fix from `docs/baseline.md`), and transcribes that. Each word gets
+  `"speaker": "ch2"` for the channel that is loudest under it (RMS on the raw
+  channels, before the mix), or `"overlap"` when the top two are within 3 dB.
+  Each segment gets the majority label of its words. Word times are computed
+  for labelling even when `word_timestamps` is false; they are only returned
+  when it is true. A channel the file does not have → 422 `invalid_channels`.
+- `srt=true` — adds `"srt"`: one cue per segment, the segment's speaker (if
+  any) at the start of the line, e.g. `[ch3] ...`.
+
 Every response carries an `X-Request-ID` header; errors carry it in the body
 too, so a failure can be matched to its log line.
 
@@ -128,7 +155,7 @@ too, so a failure can be matched to its log line.
 | 413 | `file_too_large` | over 100 MB (`MAX_UPLOAD_BYTES`) |
 | 415 | `invalid_audio` | not decodable audio (corrupt, truncated, not audio) |
 | 422 | `audio_too_long` | over 2 hours (`MAX_DURATION_S`) |
-| 422 | `invalid_request`, `invalid_language`, `invalid_beam_size`, `invalid_hotwords` | bad fields |
+| 422 | `invalid_request`, `invalid_language`, `invalid_beam_size`, `invalid_hotwords`, `invalid_channels` | bad fields |
 | 503 | `model_loading` | model still loading (`Retry-After: 30`) |
 | 503 | `model_unavailable` | model failed to load — see `/health` |
 | 503 | `queue_full` | more than `QUEUE_MAX` requests waiting (`Retry-After: 60`) |
